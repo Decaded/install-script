@@ -20,6 +20,7 @@
 # - NVM
 # - Git
 # - Fail2ban
+# - OpenVPN
 # - Static IP / Netplan
 # - Main
 
@@ -27,7 +28,7 @@
 # Metadata and Constants
 # ==============================================================================
 
-SCRIPT_VERSION="3.0.0"
+SCRIPT_VERSION="3.1.0"
 SCRIPT_URL="https://raw.githubusercontent.com/Decaded/install-script/refs/heads/main/install.sh"
 
 SSH_CONFIG="/etc/ssh/sshd_config"
@@ -36,6 +37,10 @@ NETPLAN_CONFIG="/etc/netplan/01-network-manager-all.yaml"
 NGINX_DEFAULT_SITE="/etc/nginx/sites-available/default"
 NGINX_CERT_DIR="/etc/nginx/cert"
 WEB_ROOT="/var/www/html"
+OPENVPN_SERVER_CONFIG="/etc/openvpn/server.conf"
+OPENVPN_EASYRSA_DIR="/etc/openvpn/easy-rsa"
+OPENVPN_CLIENT_DIR="/etc/openvpn/client-configs"
+OPENVPN_CRL="/etc/openvpn/crl.pem"
 
 # ==============================================================================
 # Common Helpers
@@ -66,7 +71,7 @@ check_sudo_privileges() {
 
 validate_port() {
   local port="$1"
-  if ! [[ "$port" =~ ^[0-9]+$ ]] || ((port < 1 || port > 65535)); then
+  if ! [[ "$port" =~ ^[0-9]+$ ]] || ((10#$port < 1 || 10#$port > 65535)); then
     echo "Error: Invalid port number. Please enter a valid numeric port between 1 and 65535."
     return 1
   fi
@@ -102,6 +107,7 @@ show_menu() {
   echo "5) Set up SSH key-based authentication"
   echo "6) Configure Static IP Address"
   echo "7) Configure Fail2ban"
+  echo "8) Install/Configure OpenVPN"
   echo
   echo "r) Revert Static IP to DHCP"
   echo "u) Check for script updates"
@@ -122,6 +128,7 @@ show_menu() {
   5) setup_ssh_key_authentication ;;
   6) configure_static_ip ;;
   7) configure_fail2ban ;;
+  8) openvpn_menu ;;
   r|R) revert_static_ip ;;
   u|U) check_for_updates ;;
   9)
@@ -450,17 +457,20 @@ start_firewalld() {
   return 1
 }
 
-add_firewalld_tcp_port() {
+add_firewalld_port() {
   local port="$1"
+  local proto="${2:-tcp}"
+  local proto_label
+  proto_label=$(echo "$proto" | tr '[:lower:]' '[:upper:]')
 
   if is_firewalld_running; then
-    if sudo firewall-cmd --permanent --query-port="$port"/tcp >/dev/null 2>&1; then
-      echo "Port $port [TCP] is already open. Skipping."
+    if sudo firewall-cmd --permanent --zone=public --query-port="$port/$proto" >/dev/null 2>&1; then
+      echo "Port $port [$proto_label] is already open. Skipping."
       return 0
     fi
 
-    echo "Opening port $port [TCP]..."
-    sudo firewall-cmd --permanent --zone=public --add-port="$port"/tcp
+    echo "Opening port $port [$proto_label]..."
+    sudo firewall-cmd --permanent --zone=public --add-port="$port/$proto"
     return $?
   fi
 
@@ -469,13 +479,17 @@ add_firewalld_tcp_port() {
     return 1
   fi
 
-  if sudo firewall-offline-cmd --zone=public --query-port="$port"/tcp >/dev/null 2>&1; then
-    echo "Port $port [TCP] is already open. Skipping."
+  if sudo firewall-offline-cmd --zone=public --query-port="$port/$proto" >/dev/null 2>&1; then
+    echo "Port $port [$proto_label] is already open. Skipping."
     return 0
   fi
 
-  echo "Firewalld is not running. Opening port $port [TCP] in the offline configuration..."
-  sudo firewall-offline-cmd --zone=public --add-port="$port"/tcp
+  echo "Firewalld is not running. Opening port $port [$proto_label] in the offline configuration..."
+  sudo firewall-offline-cmd --zone=public --add-port="$port/$proto"
+}
+
+add_firewalld_tcp_port() {
+  add_firewalld_port "$1" tcp
 }
 
 configure_firewalld_ports() {
@@ -1199,6 +1213,805 @@ configure_fail2ban() {
   esac
 
   echo "Fail2ban configuration completed."
+}
+
+# ==============================================================================
+# OpenVPN
+# ==============================================================================
+
+openvpn_menu() {
+  while true; do
+    clear
+    echo "╔════════════════════════════════════════════════════════╗"
+    echo "║             OpenVPN Server Menu                       ║"
+    echo "╚════════════════════════════════════════════════════════╝"
+    echo
+    echo "1) Set up OpenVPN server"
+    echo "2) Generate client configuration"
+    echo "3) Revoke client certificate"
+    echo "4) Show service status"
+    echo "5) Usage how-to"
+    echo "0) Back to main menu"
+    echo
+    read -rp "Enter your choice: " openvpn_choice
+
+    case $openvpn_choice in
+    1)
+      openvpn_setup_server
+      openvpn_pause
+      ;;
+    2)
+      openvpn_generate_client
+      openvpn_pause
+      ;;
+    3)
+      openvpn_revoke_client
+      openvpn_pause
+      ;;
+    4)
+      openvpn_status
+      openvpn_pause
+      ;;
+    5)
+      openvpn_usage_guide
+      openvpn_pause
+      ;;
+    0) return ;;
+    *)
+      echo "Invalid choice."
+      sleep 2
+      ;;
+    esac
+  done
+}
+
+openvpn_pause() {
+  echo
+  read -rp "Press Enter to return to the OpenVPN menu..."
+}
+
+openvpn_usage_guide() {
+  clear
+  echo "OpenVPN usage guide"
+  echo
+  echo "The VPN is split tunnel. Your internet keeps using the normal route."
+  echo "The OS chooses the path by destination address."
+  echo
+  echo "1. SSH to this server over the VPN"
+  echo "   ssh $USER@10.8.0.1"
+  echo "   Do not use the public server IP if you want the VPN path."
+  echo
+  echo "2. Reach a NAS or another service on the server LAN"
+  echo "   Run setup option 1 and answer yes to pushing a LAN route."
+  echo "   Example subnet: 192.168.1.0/24"
+  echo "   Use the private NAS address, for example 192.168.1.50."
+  echo "   Your LAN router must send 10.8.0.0/24 back to this server."
+  echo "   Add a static route, for example: 10.8.0.0/24 via <server LAN IP>"
+  echo "   Without that route, LAN replies will not return to VPN clients."
+  echo
+  echo "3. Check the route from the client"
+  echo "   ip route get 10.8.0.1"
+  echo "   ip route get 192.168.1.50"
+  echo "   The output should show dev tun0 for VPN destinations."
+  echo
+  echo "4. Hostnames and server address"
+  echo "   Use a dynamic DNS hostname if this server IP can change."
+  echo "   A name that resolves to a public IP will not use the VPN."
+  echo "   Use the private IP or add a hosts entry on the client."
+}
+
+openvpn_config_value() {
+  grep -E "^$1 " "$OPENVPN_SERVER_CONFIG" 2>/dev/null | head -n1 | awk '{print $2}'
+}
+
+openvpn_valid_ipv4() {
+  local address="$1"
+  local a b c d octet
+
+  if ! [[ "$address" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
+    return 1
+  fi
+
+  IFS=. read -r a b c d <<<"$address"
+  for octet in "$a" "$b" "$c" "$d"; do
+    if ((10#$octet > 255)); then
+      return 1
+    fi
+  done
+
+  return 0
+}
+
+openvpn_detect_public_ip() {
+  local urls=(
+    "https://api.ipify.org"
+    "https://ifconfig.me/ip"
+    "https://icanhazip.com"
+  )
+  local url address
+
+  if command_exists curl; then
+    for url in "${urls[@]}"; do
+      address=$(curl -fsSL --max-time 5 "$url" 2>/dev/null | tr -d '[:space:]')
+      if openvpn_valid_ipv4 "$address"; then
+        echo "$address"
+        return 0
+      fi
+    done
+  fi
+
+  if command_exists wget; then
+    for url in "${urls[@]}"; do
+      address=$(wget -qO- --timeout=5 "$url" 2>/dev/null | tr -d '[:space:]')
+      if openvpn_valid_ipv4 "$address"; then
+        echo "$address"
+        return 0
+      fi
+    done
+  fi
+
+  return 1
+}
+
+openvpn_valid_client_name() {
+  local name="$1"
+
+  if ! [[ "$name" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    return 1
+  fi
+
+  case "$name" in
+  server|ca|dh|ta|crl) return 1 ;;
+  esac
+
+  return 0
+}
+
+openvpn_valid_cidr() {
+  local cidr="$1"
+  local network mask a b c d octet
+  local ip_int host_bits host_mask net_int
+
+  if [[ "$cidr" != */* ]]; then
+    return 1
+  fi
+
+  network=${cidr%/*}
+  mask=${cidr#*/}
+
+  if ! [[ "$network" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || ! [[ "$mask" =~ ^[0-9]+$ ]]; then
+    return 1
+  fi
+
+  if ((10#$mask > 32)); then
+    return 1
+  fi
+
+  IFS=. read -r a b c d <<<"$network"
+  for octet in "$a" "$b" "$c" "$d"; do
+    if ((10#$octet > 255)); then
+      return 1
+    fi
+  done
+
+  ip_int=$(((10#$a * 16777216) + (10#$b * 65536) + (10#$c * 256) + 10#$d))
+  host_bits=$((32 - 10#$mask))
+  host_mask=$(((1 << host_bits) - 1))
+  net_int=$((ip_int & ~host_mask))
+
+  [ "$ip_int" -eq "$net_int" ]
+}
+
+openvpn_validate_pki() {
+  local pki="$OPENVPN_EASYRSA_DIR/pki"
+  local file
+
+  for file in ca.crt private/ca.key issued/server.crt private/server.key dh.pem ta.key; do
+    if ! sudo test -f "$pki/$file"; then
+      echo "Error: missing PKI file $pki/$file."
+      return 1
+    fi
+  done
+
+  if ! sudo openssl verify -CAfile "$pki/ca.crt" "$pki/issued/server.crt" >/dev/null 2>&1; then
+    echo "Error: server certificate does not verify against the CA at $pki/ca.crt."
+    return 1
+  fi
+
+  return 0
+}
+
+openvpn_client_cert_usable() {
+  local name="$1"
+  local pki="$OPENVPN_EASYRSA_DIR/pki"
+
+  if ! sudo test -f "$pki/issued/$name.crt" || ! sudo test -f "$pki/private/$name.key"; then
+    return 1
+  fi
+
+  if ! sudo openssl verify -CAfile "$pki/ca.crt" "$pki/issued/$name.crt" >/dev/null 2>&1; then
+    return 1
+  fi
+
+  if ! sudo openssl x509 -in "$pki/issued/$name.crt" -noout -ext extendedKeyUsage 2>/dev/null | grep -q 'TLS Web Client Authentication'; then
+    return 1
+  fi
+
+  if sudo test -f "$pki/index.txt" && sudo grep -qE "^R[[:space:]].*/CN=$name([[:space:]]|$)" "$pki/index.txt"; then
+    return 1
+  fi
+
+  return 0
+}
+
+openvpn_ensure_ready() {
+  if ! package_installed openvpn; then
+    echo "OpenVPN is not installed. Run setup first."
+    return 1
+  fi
+
+  if [ ! -f "$OPENVPN_SERVER_CONFIG" ]; then
+    echo "No server configuration found at $OPENVPN_SERVER_CONFIG. Run setup first."
+    return 1
+  fi
+
+  if ! sudo test -f "$OPENVPN_EASYRSA_DIR/pki/ca.crt"; then
+    echo "No OpenVPN PKI found at $OPENVPN_EASYRSA_DIR. Run setup first."
+    return 1
+  fi
+
+  openvpn_validate_pki
+}
+
+openvpn_generate_tls_crypt_key() {
+  local key_path="$1"
+
+  if sudo sh -c 'umask 077; openvpn --genkey --secret "$1"' sh "$key_path" >/dev/null 2>&1; then
+    return 0
+  fi
+
+  sudo rm -f "$key_path"
+  sudo sh -c 'umask 077; openvpn --genkey secret "$1"' sh "$key_path" >/dev/null 2>&1
+}
+
+openvpn_ensure_pki() {
+  if [ ! -x "$OPENVPN_EASYRSA_DIR/easyrsa" ]; then
+    if [ ! -d /usr/share/easy-rsa ]; then
+      echo "Error: easy-rsa files were not found in /usr/share/easy-rsa."
+      return 1
+    fi
+
+    sudo mkdir -p "$OPENVPN_EASYRSA_DIR"
+    sudo cp -a /usr/share/easy-rsa/. "$OPENVPN_EASYRSA_DIR/"
+  fi
+
+  if sudo test -d "$OPENVPN_EASYRSA_DIR/pki" && ! sudo test -f "$OPENVPN_EASYRSA_DIR/pki/ca.crt"; then
+    echo "Error: incomplete PKI found at $OPENVPN_EASYRSA_DIR/pki."
+    echo "Move that directory aside and run setup again."
+    return 1
+  fi
+
+  if ! sudo test -f "$OPENVPN_EASYRSA_DIR/pki/ca.crt"; then
+    echo "Initializing PKI..."
+    (cd "$OPENVPN_EASYRSA_DIR" && sudo sh -c 'umask 077; ./easyrsa init-pki && ./easyrsa --batch build-ca nopass') || return 1
+  fi
+
+  if ! sudo test -f "$OPENVPN_EASYRSA_DIR/pki/dh.pem"; then
+    echo "Generating DH parameters..."
+    (cd "$OPENVPN_EASYRSA_DIR" && sudo ./easyrsa gen-dh) || return 1
+  fi
+
+  if ! sudo test -f "$OPENVPN_EASYRSA_DIR/pki/issued/server.crt" || ! sudo test -f "$OPENVPN_EASYRSA_DIR/pki/private/server.key"; then
+    echo "Creating server certificate..."
+    (cd "$OPENVPN_EASYRSA_DIR" && sudo sh -c 'umask 077; ./easyrsa --batch build-server-full server nopass') || return 1
+  fi
+
+  if ! sudo test -f "$OPENVPN_EASYRSA_DIR/pki/ta.key"; then
+    echo "Creating tls-crypt key..."
+    openvpn_generate_tls_crypt_key "$OPENVPN_EASYRSA_DIR/pki/ta.key" || return 1
+  fi
+
+  sudo chmod 600 "$OPENVPN_EASYRSA_DIR"/pki/private/*.key "$OPENVPN_EASYRSA_DIR/pki/ta.key" 2>/dev/null
+  openvpn_validate_pki
+}
+
+openvpn_persist_iptables() {
+  if ! command_exists netfilter-persistent; then
+    echo "iptables-persistent is not installed. These iptables rules will not survive reboot."
+    echo "Install iptables-persistent if you need them restored after reboot."
+    return 0
+  fi
+
+  sudo systemctl enable netfilter-persistent >/dev/null 2>&1 || true
+  if ! sudo netfilter-persistent save >/dev/null; then
+    echo "Warning: failed to save iptables rules. They may not survive reboot."
+    return 1
+  fi
+
+  echo "iptables rules saved and will be restored after reboot."
+}
+
+openvpn_open_firewall_port() {
+  local port="$1"
+  local proto="$2"
+  local firewalld_was_running=false
+
+  if command_exists firewall-cmd; then
+    if is_firewalld_running; then
+      firewalld_was_running=true
+    fi
+
+    if ! add_firewalld_port "$port" "$proto"; then
+      echo "Warning: failed to add the firewall rule for $proto port $port."
+      return 0
+    fi
+
+    if $firewalld_was_running && ! sudo firewall-cmd --reload >/dev/null; then
+      echo "Warning: failed to reload firewalld. The new port rule may not be active yet."
+    fi
+    return 0
+  fi
+
+  if command_exists iptables; then
+    if ! sudo iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT >/dev/null 2>&1; then
+      if ! sudo iptables -I INPUT 1 -p "$proto" --dport "$port" -j ACCEPT; then
+        echo "Warning: failed to add iptables rule for $proto port $port."
+        return 0
+      fi
+      echo "iptables rule added for $proto port $port."
+    fi
+    openvpn_persist_iptables
+    return 0
+  fi
+
+  echo "No supported firewall tool found. Open $proto port $port manually on this server."
+}
+
+openvpn_remove_firewall_port() {
+  local port="$1"
+  local proto="$2"
+  local firewalld_was_running=false
+
+  if command_exists firewall-cmd; then
+    if is_firewalld_running; then
+      firewalld_was_running=true
+    else
+      if ! command_exists firewall-offline-cmd; then
+        return 0
+      fi
+      if sudo firewall-offline-cmd --zone=public --query-port="$port/$proto" >/dev/null 2>&1; then
+        sudo firewall-offline-cmd --zone=public --remove-port="$port/$proto" >/dev/null
+        echo "Closed old OpenVPN port $proto/$port."
+      fi
+      return 0
+    fi
+
+    if sudo firewall-cmd --permanent --zone=public --query-port="$port/$proto" >/dev/null 2>&1; then
+      sudo firewall-cmd --permanent --zone=public --remove-port="$port/$proto" >/dev/null
+      echo "Closed old OpenVPN port $proto/$port."
+      if ! sudo firewall-cmd --reload >/dev/null; then
+        echo "Warning: failed to reload firewalld after removing the old port rule."
+      fi
+    fi
+    return 0
+  fi
+
+  if command_exists iptables; then
+    if sudo iptables -C INPUT -p "$proto" --dport "$port" -j ACCEPT >/dev/null 2>&1; then
+      sudo iptables -D INPUT -p "$proto" --dport "$port" -j ACCEPT
+      echo "Removed old iptables rule for $proto port $port."
+      openvpn_persist_iptables
+    fi
+  fi
+}
+
+openvpn_drop_user() {
+  if [ -n "$USER" ] && id -u "$USER" >/dev/null 2>&1; then
+    echo "$USER"
+  elif id -u nobody >/dev/null 2>&1; then
+    echo nobody
+  fi
+}
+
+openvpn_drop_group() {
+  local user="$1"
+
+  if [ -n "$user" ] && id -gn "$user" >/dev/null 2>&1; then
+    id -gn "$user"
+  elif getent group nogroup >/dev/null 2>&1; then
+    echo nogroup
+  fi
+}
+
+openvpn_allow_lan_forwarding() {
+  local lan_network="$1"
+  local lan_iface
+
+  lan_iface=$(ip route show default 2>/dev/null | awk '{print $5; exit}')
+  if [ -z "$lan_iface" ]; then
+    echo "Warning: could not detect the LAN interface. Allow forwarding to $lan_network manually."
+    return 0
+  fi
+
+  echo "Detected LAN interface: $lan_iface"
+
+  if command_exists firewall-cmd && is_firewalld_running; then
+    if ! sudo firewall-cmd --permanent --direct --query-rule ipv4 filter FORWARD 0 -i tun0 -o "$lan_iface" -d "$lan_network" -j ACCEPT >/dev/null 2>&1; then
+      sudo firewall-cmd --permanent --direct --add-rule ipv4 filter FORWARD 0 -i tun0 -o "$lan_iface" -d "$lan_network" -j ACCEPT
+    fi
+    if ! sudo firewall-cmd --permanent --direct --query-rule ipv4 filter FORWARD 0 -i "$lan_iface" -o tun0 -s "$lan_network" -j ACCEPT >/dev/null 2>&1; then
+      sudo firewall-cmd --permanent --direct --add-rule ipv4 filter FORWARD 0 -i "$lan_iface" -o tun0 -s "$lan_network" -j ACCEPT
+    fi
+    if ! sudo firewall-cmd --reload >/dev/null; then
+      echo "Warning: failed to reload firewalld after adding forwarding rules."
+    fi
+    return 0
+  fi
+
+  if command_exists iptables; then
+    sudo iptables -C FORWARD -i tun0 -o "$lan_iface" -d "$lan_network" -j ACCEPT 2>/dev/null ||
+      sudo iptables -I FORWARD -i tun0 -o "$lan_iface" -d "$lan_network" -j ACCEPT
+    sudo iptables -C FORWARD -i "$lan_iface" -o tun0 -s "$lan_network" -j ACCEPT 2>/dev/null ||
+      sudo iptables -I FORWARD -i "$lan_iface" -o tun0 -s "$lan_network" -j ACCEPT
+    echo "iptables forwarding rules added for $lan_network."
+    openvpn_persist_iptables
+    return 0
+  fi
+
+  echo "Warning: no firewall tool was found for forwarding to $lan_network. Add rules manually."
+}
+
+openvpn_setup_server() {
+  clear
+  echo "OpenVPN server setup"
+  echo
+
+  if ! apt_install openvpn easy-rsa; then
+    echo "Error: failed to install OpenVPN packages."
+    return 1
+  fi
+
+  local old_port=""
+  local old_proto=""
+
+  if [ -f "$OPENVPN_SERVER_CONFIG" ]; then
+    local backup_name="${OPENVPN_SERVER_CONFIG}.decoscript.backup.$(date +%Y%m%d%H%M%S)"
+    local replace_config
+
+    old_port=$(openvpn_config_value port)
+    old_proto=$(openvpn_config_value proto)
+
+    read -rp "An existing server configuration was found. Replace it? (y/N): " replace_config
+    if [[ ! "$replace_config" =~ ^[Yy]$ ]]; then
+      echo "Setup cancelled. Existing configuration was kept."
+      return 0
+    fi
+
+    if ! sudo cp "$OPENVPN_SERVER_CONFIG" "$backup_name"; then
+      echo "Error: failed to back up $OPENVPN_SERVER_CONFIG."
+      return 1
+    fi
+    echo "Backup created: $backup_name"
+  fi
+
+  local openvpn_proto="udp"
+  local proto_input
+  read -rp "Protocol [udp/tcp] (default: udp): " proto_input
+  if [ -n "$proto_input" ]; then
+    openvpn_proto=$(echo "$proto_input" | tr '[:upper:]' '[:lower:]')
+  fi
+  if [ "$openvpn_proto" != "udp" ] && [ "$openvpn_proto" != "tcp" ]; then
+    echo "Error: protocol must be udp or tcp."
+    return 1
+  fi
+
+  local openvpn_port="1194"
+  local port_input
+  read -rp "Port (default: 1194): " port_input
+  if [ -n "$port_input" ]; then
+    openvpn_port="$port_input"
+  fi
+  if ! validate_port "$openvpn_port"; then
+    return 1
+  fi
+
+  local push_lan_route=false
+  local lan_network=""
+  local push_route_answer
+  read -rp "Push a route to the server's local LAN? (y/N): " push_route_answer
+  if [[ "$push_route_answer" =~ ^[Yy]$ ]]; then
+    read -rp "LAN network in CIDR form (example: 192.168.1.0/24): " lan_network
+    if [ -z "$lan_network" ]; then
+      echo "No LAN network provided. The route will not be pushed."
+    elif ! openvpn_valid_cidr "$lan_network"; then
+      echo "Error: invalid network address or CIDR prefix."
+      return 1
+    else
+      push_lan_route=true
+    fi
+  fi
+
+  if ! openvpn_ensure_pki; then
+    return 1
+  fi
+
+  local openvpn_user
+  local openvpn_group
+  openvpn_user=$(openvpn_drop_user)
+  if [ -n "$openvpn_user" ]; then
+    openvpn_group=$(openvpn_drop_group "$openvpn_user")
+  fi
+
+  sudo mkdir -p /var/log/openvpn
+  if [ -n "$openvpn_user" ] && [ -n "$openvpn_group" ]; then
+    sudo chown "$openvpn_user:$openvpn_group" /var/log/openvpn
+  fi
+
+  sudo tee "$OPENVPN_SERVER_CONFIG" >/dev/null <<EOF
+port $openvpn_port
+proto $openvpn_proto
+dev tun
+ca $OPENVPN_EASYRSA_DIR/pki/ca.crt
+cert $OPENVPN_EASYRSA_DIR/pki/issued/server.crt
+key $OPENVPN_EASYRSA_DIR/pki/private/server.key
+dh $OPENVPN_EASYRSA_DIR/pki/dh.pem
+tls-crypt $OPENVPN_EASYRSA_DIR/pki/ta.key
+topology subnet
+server 10.8.0.0 255.255.255.0
+ifconfig-pool-persist /var/log/openvpn/ipp.txt
+keepalive 10 120
+persist-tun
+status /var/log/openvpn/openvpn-status.log
+log-append /var/log/openvpn/openvpn.log
+verb 3
+EOF
+
+  if [ -n "$openvpn_user" ] && [ -n "$openvpn_group" ]; then
+    echo "user $openvpn_user" | sudo tee -a "$OPENVPN_SERVER_CONFIG" >/dev/null
+    echo "group $openvpn_group" | sudo tee -a "$OPENVPN_SERVER_CONFIG" >/dev/null
+  else
+    echo "Warning: no unprivileged user and group found. OpenVPN will run as root."
+  fi
+
+  if [ "$openvpn_proto" = "udp" ]; then
+    echo "explicit-exit-notify 1" | sudo tee -a "$OPENVPN_SERVER_CONFIG" >/dev/null
+  fi
+
+  if $push_lan_route; then
+    echo "push \"route $lan_network\"" | sudo tee -a "$OPENVPN_SERVER_CONFIG" >/dev/null
+    echo "net.ipv4.ip_forward=1" | sudo tee /etc/sysctl.d/99-decoscript-openvpn.conf >/dev/null
+    sudo sysctl -w net.ipv4.ip_forward=1 >/dev/null
+    echo "IP forwarding enabled for the pushed LAN route."
+    echo "Your LAN router must route 10.8.0.0/24 back to this server."
+  elif [ -f /etc/sysctl.d/99-decoscript-openvpn.conf ]; then
+    sudo rm -f /etc/sysctl.d/99-decoscript-openvpn.conf
+    sudo sysctl -w net.ipv4.ip_forward=0 >/dev/null
+    echo "Removed the IPv4 forwarding setting from the previous setup."
+  fi
+
+  if sudo test -f "$OPENVPN_CRL"; then
+    echo "crl-verify $OPENVPN_CRL" | sudo tee -a "$OPENVPN_SERVER_CONFIG" >/dev/null
+  fi
+
+  sudo chown root:root "$OPENVPN_SERVER_CONFIG"
+  sudo chmod 644 "$OPENVPN_SERVER_CONFIG"
+
+  echo "Enabling and starting openvpn@server..."
+  sudo systemctl enable openvpn@server >/dev/null 2>&1
+  if ! sudo systemctl restart openvpn@server; then
+    echo "Error: OpenVPN failed to start."
+    sudo journalctl -xeu openvpn@server --no-pager | tail -n 20
+    return 1
+  fi
+
+  openvpn_open_firewall_port "$openvpn_port" "$openvpn_proto"
+
+  if [ -n "$old_port" ] && [ -n "$old_proto" ] &&
+    { [ "$old_port" != "$openvpn_port" ] || [ "$old_proto" != "$openvpn_proto" ]; }; then
+    openvpn_remove_firewall_port "$old_port" "$old_proto"
+  fi
+
+  if $push_lan_route; then
+    openvpn_allow_lan_forwarding "$lan_network"
+    echo
+    echo "Important: LAN devices must send 10.8.0.0/24 back to this server."
+    echo "Add a static route on your router, for example: 10.8.0.0/24 via <server LAN IP>"
+    echo "Without that route, LAN replies will not return to VPN clients."
+  fi
+
+  echo
+  echo "OpenVPN server setup completed."
+  echo "Config: $OPENVPN_SERVER_CONFIG"
+  echo "PKI: $OPENVPN_EASYRSA_DIR/pki"
+  echo "Use option 2 to create a client configuration."
+}
+
+openvpn_generate_client() {
+  clear
+  if ! openvpn_ensure_ready; then
+    return 1
+  fi
+
+  local server_address
+  local detected_address
+
+  echo "Tip: use a dynamic DNS hostname if this server IP can change."
+  echo "Detecting the public server address..."
+  detected_address=$(openvpn_detect_public_ip)
+  if [ -n "$detected_address" ]; then
+    echo "Detected public server address: $detected_address"
+    read -rp "Use this address, or enter a different public address or hostname [Enter uses $detected_address]: " server_address
+    if [ -z "$server_address" ]; then
+      server_address="$detected_address"
+    fi
+  else
+    echo "Could not detect the public server address."
+    read -rp "Public server address or hostname clients connect to (not the client address): " server_address
+  fi
+
+  if [ -z "$server_address" ]; then
+    echo "Error: server address is required."
+    return 1
+  fi
+
+  local client_name
+  read -rp "Client name: " client_name
+  if ! openvpn_valid_client_name "$client_name"; then
+    echo "Error: choose a name with letters, numbers, dashes, or underscores. The names server, ca, dh, ta, and crl are reserved."
+    return 1
+  fi
+
+  local client_config="$OPENVPN_CLIENT_DIR/$client_name.ovpn"
+  if [ -f "$client_config" ]; then
+    local replace_client
+    read -rp "Client '$client_name' already exists. Replace it? (y/N): " replace_client
+    if [[ ! "$replace_client" =~ ^[Yy]$ ]]; then
+      echo "Cancelled."
+      return 0
+    fi
+  fi
+
+  if openvpn_client_cert_usable "$client_name"; then
+    echo "Reusing existing certificate for '$client_name'."
+  else
+    if sudo test -f "$OPENVPN_EASYRSA_DIR/pki/issued/$client_name.crt" || sudo test -f "$OPENVPN_EASYRSA_DIR/pki/private/$client_name.key"; then
+      echo "Error: an invalid or revoked certificate already exists for '$client_name'. Choose another name."
+      return 1
+    fi
+    echo "Creating certificate for '$client_name'..."
+    (cd "$OPENVPN_EASYRSA_DIR" && sudo sh -c 'umask 077; ./easyrsa --batch build-client-full "$1" nopass' sh "$client_name") || return 1
+  fi
+
+  local openvpn_proto
+  local openvpn_port
+  openvpn_proto=$(openvpn_config_value proto)
+  openvpn_port=$(openvpn_config_value port)
+  if [ -z "$openvpn_proto" ] || [ -z "$openvpn_port" ]; then
+    echo "Error: could not read protocol or port from $OPENVPN_SERVER_CONFIG."
+    return 1
+  fi
+
+  sudo mkdir -p "$OPENVPN_CLIENT_DIR"
+  sudo sh -c 'umask 077; tee "$1" >/dev/null' sh "$client_config" <<EOF
+client
+dev tun
+proto $openvpn_proto
+remote $server_address $openvpn_port
+resolv-retry infinite
+nobind
+persist-tun
+remote-cert-tls server
+verb 3
+<ca>
+$(sudo cat "$OPENVPN_EASYRSA_DIR/pki/ca.crt")
+</ca>
+<cert>
+$(sudo cat "$OPENVPN_EASYRSA_DIR/pki/issued/$client_name.crt")
+</cert>
+<key>
+$(sudo cat "$OPENVPN_EASYRSA_DIR/pki/private/$client_name.key")
+</key>
+<tls-crypt>
+$(sudo cat "$OPENVPN_EASYRSA_DIR/pki/ta.key")
+</tls-crypt>
+EOF
+
+  local owner_group
+  owner_group=$(id -gn "$USER")
+  sudo chown "$USER:$owner_group" "$client_config"
+  sudo chmod 600 "$client_config"
+
+  echo
+  echo "Client bundle created: $client_config"
+  echo "Copy it to your client device, for example:"
+  echo "  scp $USER@<server>:$client_config ./$client_name.ovpn"
+  echo "Keep this file private. It contains the client private key."
+  echo "On Ubuntu NetworkManager, set IPv4 Method to Automatic (VPN) addresses only after import."
+  echo "A fresh import otherwise adds a default route through the tunnel and removes normal internet access."
+  echo
+  echo "Using the VPN:"
+  echo "  SSH to this server: ssh $USER@10.8.0.1"
+  echo "  For a NAS, push the LAN subnet during setup and use its private IP."
+  echo "  The LAN router must route 10.8.0.0/24 back to this server."
+  echo "  Check the path with: ip route get 192.168.1.50"
+  echo "  A hostname that resolves to a public IP will not use the VPN."
+}
+
+openvpn_revoke_client() {
+  clear
+  if ! openvpn_ensure_ready; then
+    return 1
+  fi
+
+  local client_name
+  local confirm_revoke
+  read -rp "Client name to revoke: " client_name
+  if ! openvpn_valid_client_name "$client_name"; then
+    echo "Error: choose a valid client name. The names server, ca, dh, ta, and crl are reserved."
+    return 1
+  fi
+
+  if ! sudo test -f "$OPENVPN_EASYRSA_DIR/pki/issued/$client_name.crt"; then
+    echo "No certificate found for '$client_name'."
+    return 1
+  fi
+
+  if ! openvpn_client_cert_usable "$client_name"; then
+    echo "The certificate for '$client_name' is already revoked or invalid."
+    return 1
+  fi
+
+  read -rp "Revoke '$client_name'? The existing certificate cannot be restored. (y/N): " confirm_revoke
+  if [[ ! "$confirm_revoke" =~ ^[Yy]$ ]]; then
+    echo "Revoke cancelled."
+    return 0
+  fi
+
+  (cd "$OPENVPN_EASYRSA_DIR" && sudo ./easyrsa --batch revoke "$client_name" && sudo ./easyrsa gen-crl) || return 1
+
+  sudo cp "$OPENVPN_EASYRSA_DIR/pki/crl.pem" "$OPENVPN_CRL"
+  sudo chmod 644 "$OPENVPN_CRL"
+
+  if ! grep -q '^crl-verify ' "$OPENVPN_SERVER_CONFIG"; then
+    echo "crl-verify $OPENVPN_CRL" | sudo tee -a "$OPENVPN_SERVER_CONFIG" >/dev/null
+  fi
+
+  if sudo systemctl restart openvpn@server; then
+    echo "Certificate for '$client_name' was revoked."
+    echo "CRL updated at $OPENVPN_CRL."
+    echo "Existing client bundles for this name will no longer connect."
+  else
+    echo "Certificate revoked, but OpenVPN failed to restart."
+    sudo journalctl -xeu openvpn@server --no-pager | tail -n 20
+    return 1
+  fi
+}
+
+openvpn_status() {
+  clear
+  if ! package_installed openvpn; then
+    echo "OpenVPN is not installed."
+    return 1
+  fi
+
+  echo "OpenVPN service status"
+  sudo systemctl status openvpn@server --no-pager || true
+
+  echo
+  echo "Config summary"
+  if [ -f "$OPENVPN_SERVER_CONFIG" ]; then
+    grep -E '^(port|proto|server|push|crl-verify) ' "$OPENVPN_SERVER_CONFIG" || true
+  else
+    echo "No config found at $OPENVPN_SERVER_CONFIG."
+  fi
+
+  echo
+  echo "Client bundles"
+  if [ -d "$OPENVPN_CLIENT_DIR" ]; then
+    sudo find "$OPENVPN_CLIENT_DIR" -maxdepth 1 -name '*.ovpn' -printf '%f\n' 2>/dev/null || true
+  else
+    echo "No client bundles found."
+  fi
 }
 
 # ==============================================================================

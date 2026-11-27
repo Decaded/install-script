@@ -3,7 +3,7 @@
 ## Overview
 
 This is a menu-driven server utility script for Ubuntu and other Debian-based systems. It helps automate common setup tasks without forcing one fixed stack. You choose what to install or configure:
-essential tools, Nginx, PHP, MySQL, NVM, SSH hardening, Fail2ban, static IP profiles, and more.
+essential tools, Nginx, PHP, MySQL, NVM, SSH hardening, Fail2ban, OpenVPN, static IP profiles, and more.
 
 Ubuntu is the primary target environment. Other Debian derivatives should work, but some minimal images, SBC images, and custom kernels may need extra care. If you encounter an issue,
 open an [issue](https://github.com/Decaded/install-script/issues) and include your OS, kernel version, and the menu option that failed.
@@ -64,6 +64,7 @@ The script requires sudo privileges and checks for them on startup. A menu will 
 - Configure SSH key-only authentication
 - Configure a static IP address
 - Configure Fail2ban
+- Set up an OpenVPN server for external clients
 - Revert static IP configuration to DHCP
 - Check for script updates
 - Restore SSH configuration when a backup exists
@@ -131,6 +132,26 @@ Installs the latest **[NVM](https://github.com/nvm-sh/nvm)** version and lets yo
 - Lists recent remote Node.js versions
 - Installs the version you enter
 
+### OpenVPN Server
+
+The main menu has an optional OpenVPN server setup. It installs `openvpn` and `easy-rsa`, creates a PKI under `/etc/openvpn/easy-rsa`, and writes `/etc/openvpn/server.conf`. The service drops privileges to the account that ran the setup. The server listens on UDP port 1194 by default and uses a `10.8.0.0/24` tunnel. You can choose another protocol and port during setup. An existing `server.conf` is backed up before it is replaced.
+
+The OpenVPN menu can:
+
+- Run the guided server setup
+- Create a client `.ovpn` bundle with the certificate and key inline
+- Revoke a client certificate and refresh the CRL
+- Show service status
+- Show a short usage and routing guide
+
+Client bundles are written to `/etc/openvpn/client-configs/` with permissions `600` and owned by the user who ran the helper. Copy the file to the client device and import it into an OpenVPN client. On Ubuntu NetworkManager, edit the imported connection and set IPv4 Method to **Automatic (VPN) addresses only**. A fresh import otherwise adds a default route through the tunnel and removes normal internet access. The helper first tries to detect the server public IPv4 address through public lookup services. When detection succeeds, it offers that address and accepts an override, including a hostname. When detection fails, it asks for the public address or hostname that clients will connect to. A dynamic DNS hostname is useful when the server IP can change.
+
+Traffic uses the VPN based on destination address. Use `ssh <installer>@10.8.0.1` to reach the server over the VPN. For a NAS or another LAN service, push that LAN subnet during setup and use its private IP. The LAN router must route `10.8.0.0/24` back to the server. Check the path from the client with `ip route get <address>`. A hostname that resolves to a public IP will not use the VPN.
+
+This setup does not redirect client internet traffic and does not configure NAT on the server. Clients reach the server and any networks that you explicitly push to them. If you choose to push a local LAN route, the LAN router must route `10.8.0.0/24` back to the server. The helper enables IPv4 forwarding for that case and adds forwarding rules when firewalld or iptables is available. When iptables is used, the script saves those rules with iptables-persistent if it is installed. Otherwise it prints a message explaining that the rules will not survive reboot.
+
+When firewalld is available, the helper opens the chosen UDP or TCP port in the public zone. When iptables is available, it adds an INPUT rule for that port and saves it with iptables-persistent if that package is installed. Otherwise it prints a message explaining that the rule will not survive reboot. If neither tool is available, the helper prints the port that must be opened manually.
+
 ### Static IP Configuration
 
 Configure a static IP address using **Netplan**.
@@ -158,6 +179,7 @@ A revert option is available from the main menu to switch an interface back to D
 
 - Firewalld depends on working kernel netfilter/nftables support. On some minimal Armbian or SBC images, firewalld may not be usable until the kernel is updated and the system is rebooted.
 - SSH and network changes can disconnect you from a remote server if incorrect values are entered. Keep another access path available when possible.
+- OpenVPN needs the chosen UDP or TCP port reachable from the client network. A pushed LAN route also needs a return route on your LAN router and permission in the server firewall.
 
 ---
 
