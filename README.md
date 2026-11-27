@@ -45,7 +45,7 @@ open an [issue](https://github.com/Decaded/install-script/issues) and include yo
    ./install.sh
    ```
 
-The script requires sudo privileges and checks for them on startup. A menu will appear with the available actions.
+The script requires sudo access. When passwordless sudo is not enabled, it prompts as needed in an interactive terminal. A menu will appear with the available actions.
 
 <div align="center">
   <img src="images/main_menu.png" alt="Script Menu Preview">
@@ -83,17 +83,22 @@ Install any combination of common utilities from a checklist:
 - **[unattended-upgrades](https://wiki.debian.org/UnattendedUpgrades)** - automatic security updates
 - **[Pi-hole](https://pi-hole.net/)** - ad blocker and optional DHCP server
 
-When selected, some tools offer follow-up configuration. Firewalld asks for the current SSH port, opens that port, and checks for working netfilter/nftables support before trying to start
-the service. Fail2ban can use the default setup or a custom `jail.local` URL. Git can configure global name, email, and default branch.
+When selected, some tools offer follow-up configuration. Firewalld asks for the current SSH port, opens that port in the active or default zone, and checks for working netfilter/nftables support before trying to start
+the service. Fail2ban can use the default setup or a custom `jail.local` URL. A custom URL is downloaded to a temporary file, shown as a short preview, and applied only after you confirm. The script backs up the previous jail file, adds the detected SSH client IP to an ignore list, validates the configuration with `fail2ban-client -t`, and restores the backup on failure. It then enables the service and verifies that it is active and has at least one jail. Git can configure global name, email, and default branch.
 
 ### SSH Configuration
 
 Switch to key-only SSH authentication. The script:
 
-- Disables password-based logins
-- Enables public key authentication
-- Adds the provided public key to `~/.ssh/authorized_keys`
-- Creates a backup of your SSH config
+- Validates the public key before making changes
+- Adds the provided public key to the resolved user's `~/.ssh/authorized_keys`, using `SUDO_USER` when the script runs through sudo
+- Sets `~/.ssh` to `700` and `authorized_keys` to `600`
+- Warns that `/etc/ssh/sshd_config` is global and that password-only accounts can be locked out
+- Requires typed `I UNDERSTAND` when the resolved user is `root`
+- Asks you to confirm key login from another SSH session
+- Disables password-based logins after that confirmation
+- Inserts new directives before any `Match` block and verifies the effective settings
+- Creates a validated backup of your SSH config and prunes old backups only after success
 - Provides a restore option when a backup exists
 
 Backup file location:
@@ -106,7 +111,7 @@ The script keeps the five most recent SSH config backups.
 
 ### Passwordless Sudo
 
-Enables password-free sudo access if desired. If your system already uses this configuration, the script leaves it unchanged.
+Enables password-free sudo access if desired. The target is the user who ran the script, resolved through `SUDO_USER` when needed. The script validates the username, writes a `0440` drop-in under `/etc/sudoers.d/`, checks it with `visudo -cf`, and leaves an existing rule unchanged.
 
 ### Web Server Setup
 
@@ -118,17 +123,22 @@ Choose one of three web server paths:
 
 The web server setup can:
 
-- Remove Apache2 if it is installed, to avoid port conflicts
+- Ask before removing Apache2 packages when Apache2 is installed
 - Enable and start Nginx
-- Install common PHP/FPM packages and configure Nginx for PHP
+- Offer a PHP version selector with latest available as the default
+- Install the selected PHP/FPM packages and verify the FPM service and socket before writing the Nginx site
+- Ask before replacing the default site and restore the backup when Nginx validation or reload fails
 - Create `/etc/nginx/cert` for SSL certificates
+- Ask before changing ownership of an existing web root
 - Create a simple default page if the web root is empty
-- Open HTTP and HTTPS ports when firewalld is available
+- Open HTTP and HTTPS ports in the active or default firewalld zone and keep the current SSH port permitted before a reload
+- Keep the public `info.php` test page out of the web root
 
 ### Node.js via NVM
 
 Installs the latest **[NVM](https://github.com/nvm-sh/nvm)** version and lets you choose a Node.js version to install:
 
+- Downloads the NVM installer with `curl` and checks for failures
 - Lists recent remote Node.js versions
 - Installs the version you enter
 
@@ -158,28 +168,31 @@ Configure a static IP address using **Netplan**.
 
 Supports:
 
-- IP address
-- Subnet
-- Gateway
-- DNS servers
+- Validated IPv4 address
+- Validated CIDR prefix
+- Gateway inside the chosen subnet that is not the address, network, or broadcast address
+- Validated DNS servers
 
 If Netplan is not present, the script installs `netplan.io` before writing the configuration. It also installs `net-tools` when needed to list network interfaces.
 
-Before changing an existing Netplan file, the script creates a backup under:
+Network changes require an interactive terminal. Each menu action re-runs file selection, so choose the same file for static IP and DHCP revert if you want to change the same profile. The script lists existing `/etc/netplan/*.yaml` files or asks for a path when none exist. Custom paths must be absolute `/etc/netplan/*.yaml` paths, must not contain `..`, and must not be symlinks. The script shows the planned configuration and asks for confirmation before writing it. It preserves an existing `renderer:` value and asks you to confirm when the renderer and the detected interface state disagree. It runs `netplan generate`, then uses `netplan try` with a 120 second timeout when available and falls back to `netplan apply`. If the trial or apply fails, it restores the backup and prints the manual restore command. Before changing an existing Netplan file, it creates a timestamped copy under:
 
 ```bash
 /etc/netplan/backups_decoscript/
 ```
 
-A revert option is available from the main menu to switch an interface back to DHCP.
+Backups use mode `600` and the script keeps the ten most recent files.
+
+A revert option is available from the main menu to switch an interface back to DHCP. It uses the same trial and rollback path as static IP configuration.
 
 ---
 
 ## Notes
 
-- Firewalld depends on working kernel netfilter/nftables support. On some minimal Armbian or SBC images, firewalld may not be usable until the kernel is updated and the system is rebooted.
-- SSH and network changes can disconnect you from a remote server if incorrect values are entered. Keep another access path available when possible.
+- Firewalld rules are added to the active or default zone, not a hardcoded zone. Firewalld depends on working kernel netfilter/nftables support. On some minimal Armbian or SBC images, firewalld may not be usable until the kernel is updated and the system is rebooted.
+- SSH and network changes can disconnect you from a remote server if incorrect values are entered. Keep another access path available when possible. SSH password authentication is a global setting and affects every account, not only the account that ran the script.
 - OpenVPN needs the chosen UDP or TCP port reachable from the client network. A pushed LAN route also needs a return route on your LAN router and permission in the server firewall.
+- Exiting keeps the script file by default. Removal requires a `y` answer.
 
 ---
 
